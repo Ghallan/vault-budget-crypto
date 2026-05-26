@@ -25,13 +25,16 @@ Each sub-key is derived as `HKDF-SHA256(IKM=MasterKey, salt="", info=<domain>, l
 
 Currently allocated `info` strings:
 
-| Domain string         | Purpose                                                    |
-|-----------------------|------------------------------------------------------------|
-| `sqlcipher`           | Encryption key for the local SQLite database (sql.js WASM) |
-| `vault-sync`          | Encryption key for sync blobs uploaded to the backend      |
-| `hmac-integrity`      | HMAC-SHA256 key for mutation event integrity               |
-| `attachment`          | Encryption key for receipts and other binary attachments   |
-| (additional product domains exist in the production codebase and are added the same way) |
+| Domain string         | Purpose                                                          | Defined in                            |
+|-----------------------|------------------------------------------------------------------|---------------------------------------|
+| `sqlcipher`           | Encryption key for the local SQLite database (sql.js WASM)       | `web/crypto-abstraction-layer.ts`     |
+| `vault-sync`          | Encryption key for sync blobs uploaded to the backend            | `web/crypto-abstraction-layer.ts`     |
+| `hmac-integrity`      | HMAC-SHA256 key for mutation event integrity                     | `web/crypto-abstraction-layer.ts`     |
+| `attachment`          | Encryption key for receipts and other binary attachments         | `web/crypto-abstraction-layer.ts`     |
+| `change-feed`         | Encryption key for the local change-feed log                     | `web/crypto-abstraction-layer.ts`     |
+| `sync-event-key`      | AES-256-GCM key for individual sync events                       | `web/sync-crypto.ts`                  |
+| `vault-export`        | AES-256-GCM key for portable `.vault-budget` files               | `web/vault-export-crypto.ts`          |
+| (additional product domains may be added in future features; each goes through the same domain-separation rule below) |
 
 **Rule** — adding a feature that needs a key:
 * Pick a *new* `info` string that does not collide with any in this
@@ -74,8 +77,28 @@ Currently allocated `info` strings:
 * Word count: **12** words → 128 bits of entropy.
 * Entropy source: the first 16 bytes of the MasterKey (not random!).
   This means: same passphrase + same salt → same mnemonic. Designed so
-  the user's recovery kit is reproducible if they remember their
+  the user's backup phrase is reproducible if they remember their
   passphrase and the salt is still on the server.
+
+**Status today** — the mnemonic is *display-only*: production code
+exports `toMnemonic` (to show the user the 12 words during the
+"recovery kit" step of onboarding) but does **not** wire
+`fromMnemonic(words)` into any unlock or recovery flow. The export is
+kept for cross-platform parity tests in `vectors/crypto-vectors.json`.
+A future self-service recovery flow that *does* consume `fromMnemonic`
+would expose a 128-bit-entropy recovery path; the threat-model and
+the UI will be updated together at that point. Until then, the
+brute-force floor on the vault is the Argon2id-cost on the passphrase,
+which is the 256-bit MasterKey case.
+
+## KeyCheck
+
+* `keyCheck = SHA-256(MasterKey)[:16]` hex-encoded → 32 hex chars.
+* Stored server-side alongside `vault_salt`, in the `users` table.
+* Public by design; comparison can be ordinary (non-constant-time).
+* **Not** an authentication of vault ciphertext — that's HMAC's job.
+* See `web/keycheck.ts` for the canonical implementation and
+  `docs/ZERO-KNOWLEDGE.md` §4 for the design intent.
 
 ## What MUST NOT be in logs
 

@@ -1,106 +1,155 @@
 # Vault-Budget — Cryptographic Core (Public)
 
-> **What this repo is** — the *exact* source code of every cryptographic
-> primitive used to encrypt your data inside [Vault-Budget](https://vault-budget.com).
-> Nothing here is reduced, simplified or marketing-friendly: this is the
-> code that runs in your browser and on our backend.
+> **What this repo is** — the production source of the cryptographic
+> primitives that compose [Vault-Budget](https://vault-budget.com)'s
+> zero-knowledge boundary. Same files the browser ships, same algorithm
+> choices the iOS / Android / Backend implementations are checked
+> against. Published as auditable material rather than as a usable
+> library.
 >
-> **What this repo is for** — to be **audited**. Vault-Budget claims to be
-> zero-knowledge. The claim is verifiable only if anyone can read the code
-> that performs the encryption. Here it is, in full, cross-platform.
+> **What this repo is for** — to be **audited**. Vault-Budget claims
+> to be zero-knowledge for vault content. The claim is verifiable only
+> if anyone can read the code that performs the encryption. Here it
+> is, with cross-platform test vectors and a design document that
+> declares its intent so the code can be checked against it.
 
 ---
 
-## What is "zero-knowledge" for Vault-Budget?
+## Two distinct credentials, one product
 
-Three guarantees, technically enforced:
+Vault-Budget uses **two different user credentials**, and the audit
+hinges on keeping them separate:
 
-1. **Your passphrase never leaves your device.**
-   Argon2id derivation runs locally — the server only receives a salt and a
-   16-byte `keyCheck`, never the passphrase nor the derived `MasterKey`.
+| Credential          | Lives where             | What it grants            | Server-visible?   |
+|---------------------|-------------------------|---------------------------|-------------------|
+| **Account password** | Server, as `bcrypt(...)` | Logging into the account (billing, device list, sync session). | Yes, in hashed form |
+| **Vault passphrase** | Client only, never sent | Deriving the MasterKey that encrypts vault data. | **No, in any form** |
 
-2. **Your data is encrypted before upload.**
-   Banks, accounts, operations, budgets, attachments, B2B invoices: all
-   serialised, AES-256-GCM encrypted with a key derived from your
-   passphrase, and only *then* sent for storage. The server stores opaque
-   `BYTEA` blobs and has no key material to open them.
-
-3. **Sub-keys are domain-separated.**
-   HKDF-SHA256 derives independent sub-keys for SQLCipher (local DB), sync
-   (vault blobs), HMAC integrity, attachments, signature shares, etc. A
-   leak in one domain cannot compromise another.
-
-A small server-side surface remains unencrypted by necessity: account email
-(for login), bcrypt password hash, Stripe customer ID, sync metadata
-(HLCs, blob sizes, timestamps), short-lived server logs. These are
-disclosed in the [public privacy notice](https://vault-budget.com/privacy)
-and are minimal by design.
+Throughout this repository — code, docs, comments — "passphrase"
+refers exclusively to the **vault passphrase**. The account password
+is a normal bcrypt-hashed login secret; compromising it lets an
+attacker log in and see the same opaque ciphertexts the server
+already sees, but **not** decrypt the user's vault. The
+zero-knowledge property covers the vault passphrase, not the account
+password. `docs/ZERO-KNOWLEDGE.md` opens with this distinction in
+detail.
 
 ---
 
 ## What's in this repo
 
-| Folder         | Contents                                                                 |
-|----------------|--------------------------------------------------------------------------|
-| `web/`         | Browser-side crypto (WebCrypto + argon2-browser + @scure/bip39)          |
-| `backend/`     | Node.js server-side crypto (only used for *generating* shared test vectors — the production backend has **no** decryption capability) |
-| `vectors/`     | Synthetic cross-platform test vectors (`crypto-vectors.json`)            |
-| `docs/`        | Design documents (Zero-Knowledge model, invariants, threat model)        |
+### `web/` — primitives that compose the ZK boundary
 
-What's **not** here, and why:
+| File                                | Role                                                                          |
+|-------------------------------------|-------------------------------------------------------------------------------|
+| `crypto-abstraction-layer.ts`       | Argon2id key derivation + the HKDF-SHA256 sub-key fan-out (browser)            |
+| `crypto-abstraction-layer-node.ts`  | Same surface, Node.js shim (used to generate the test vectors)                 |
+| `buffer-compat.ts`                  | Uint8Array ↔ ArrayBuffer helper                                                |
+| `hmac-core.ts`                      | The single HMAC-SHA256 compute / verify pair (constant-time both paths)        |
+| `keycheck.ts`                       | `SHA-256(MasterKey)[:16]` fingerprint for fast-fail unlock (see §4 of ZK doc)  |
+| `sync-crypto.ts`                    | HKDF sub-key + AES-256-GCM helpers for the sync layer                          |
+| `vault-export-crypto.ts`            | AES-256-GCM envelope for portable `.vault-budget` files                        |
+| `attachment-crypto.ts`              | AES-256-GCM for receipts / file attachments                                    |
+| `signature-share-crypto.ts`         | AES-256-GCM + URL-fragment-key capability links for B2B signature shares       |
+| `integrity/integrity-helpers-operation-example.ts` | Worked example of the per-feature canonical form that HMAC integrity covers   |
+| `integrity/_types-example.ts`       | Minimal stand-in `Operation` shape so the example compiles standalone          |
 
-* No application code (UI, business logic, persistence) — that's outside
-  the audit perimeter for cryptography. The pieces you see here are the
-  *only* primitives the production app uses for encryption.
-* No production keys, no production data, no infrastructure config.
-* No private deployment information.
+### `backend/`
 
-If you spot something you think is missing for a proper audit, please tell
-us (see `SECURITY.md`).
+| File                                | Role                                                                          |
+|-------------------------------------|-------------------------------------------------------------------------------|
+| `crypto-abstraction-layer.ts`       | Node.js mirror, used exclusively for generating the shared test vectors. The production backend has **no decryption capability** for vault content. |
+
+### `vectors/`
+
+`crypto-vectors.json` — synthetic cross-platform test vectors
+(`Argon2id`, `HKDF-SHA256` for every allocated `info` string,
+`AES-256-GCM` round-trip, `HMAC-SHA256`, `BIP39` round-trip). Every
+platform's implementation is checked against these in CI and must
+produce byte-identical output.
+
+### `docs/`
+
+* `ZERO-KNOWLEDGE.md` — data flow, server-visible vs server-invisible
+  surface, threat model.
+* `INVARIANTS.md` — parameter choices, sub-key domain table, things
+  you should *not* change without bumping the vector file's `version`.
+
+### `AUDIT-RESPONSE.md`
+
+A line-by-line response to the first external audit (May 2026), with
+links to the commits that addressed each finding. Subsequent audits
+will get the same treatment.
+
+---
+
+## What's NOT in this repo, and why
+
+* **Application code** (UI, routing, persistence, business logic).
+  Out of scope: the audit perimeter is the cryptographic boundary,
+  not the full app.
+* **The per-feature `<entity>-integrity.ts` canonicalisers** (Account,
+  Budget, Goal, Category, Client, Beneficiary, …). They are not
+  cryptographic — they all follow the exact same `pipe-joined
+  canonical form + computeHmacHex` pattern as the published
+  `integrity-helpers-operation-example.ts`. Republishing all of them
+  would leak the full product data schema (table names, business
+  field names) for no incremental audit benefit. If your audit needs
+  to see them, the team will share them under the disclosure
+  procedure in `SECURITY.md`.
+* **The crypto Web Worker scaffold** (`src/workers/crypto-worker.ts`
+  in the Web repo). Argon2id currently runs in the main thread via
+  `argon2-browser`; the worker file is a scaffold for moving it
+  off-thread without changing any algorithmic choices. Once it
+  becomes the actual execution path, it will be added here.
+* **Production keys, real user data, infrastructure config.**
+  None of these are crypto-relevant and none of them are here.
+
+If you spot something missing for a proper audit, please flag it via
+`SECURITY.md`. We'd rather add a file than have you working from
+partial material.
 
 ---
 
 ## How to audit
 
-1. **Read `docs/ZERO-KNOWLEDGE.md`** for the data-flow and threat model.
-2. **Read `docs/INVARIANTS.md`** for the parameter choices, domain
-   separation strings, and constant-time-comparison requirements.
-3. **Inspect `web/crypto-abstraction-layer.ts` and
-   `backend/crypto-abstraction-layer.ts`** side by side. They are
-   purposefully kept short and minimal so the diff between platforms is
-   trivial to verify.
-4. **Run the test vectors** (`vectors/crypto-vectors.json`) against either
-   implementation. Both must produce byte-identical outputs.
-
-Same vectors are baked into the iOS and Android implementations of
-Vault-Budget; if those are interesting to you, the team can release them
-on request.
+1. Read `docs/ZERO-KNOWLEDGE.md` for the data-flow and threat model
+   (in particular the "two credentials" framing).
+2. Read `docs/INVARIANTS.md` for parameter choices and domain
+   separation.
+3. Inspect `web/crypto-abstraction-layer.ts` and
+   `backend/crypto-abstraction-layer.ts` side-by-side. They are kept
+   short on purpose so the diff between platforms is trivial to
+   verify.
+4. Run the test vectors in `vectors/crypto-vectors.json` against
+   either implementation. The same vectors run against the iOS and
+   Android implementations of Vault-Budget; the team can share those
+   on request.
 
 ---
 
 ## Cross-platform parity
 
-The single most important invariant: for any given `(passphrase, salt)`,
-every platform must derive the same `MasterKey`. Same for every
-sub-derivation, every HMAC, every AES-GCM ciphertext under the same key
-and nonce. The vectors in `vectors/crypto-vectors.json` are the
-contractual test set every platform's implementation is checked against
-in CI.
+The single most important invariant: for any given `(passphrase,
+salt)`, every platform must derive the same `MasterKey`. Same for
+every sub-derivation, every HMAC, every AES-GCM ciphertext under the
+same key and nonce. `vectors/crypto-vectors.json` is the contractual
+test set every platform's implementation is checked against in CI.
 
-Concretely: if you encrypt a vault on Web and import it on iOS, you must
-be able to unlock it with the same passphrase. The cross-platform parity
-test is what makes that guarantee technically true rather than just
-written on the box.
+Concretely: if you encrypt a vault on Web and import it on iOS, you
+must unlock with the same passphrase. Cross-platform parity is what
+makes that guarantee technically true rather than merely promised.
 
 ---
 
 ## Licence
 
-MIT — see `LICENSE`. The code here is open so it can be reviewed; you are
-free to read, learn from it, port it, fork it.
+MIT — see `LICENSE`. The code is open so it can be reviewed; you are
+free to read, learn from, port, fork it.
 
-The Vault-Budget brand and the application itself remain proprietary; this
-licence covers only the cryptographic primitive code in this repository.
+The "Vault-Budget" brand and the application itself remain
+proprietary; this licence covers only the cryptographic primitive
+code in this repository.
 
 ---
 
